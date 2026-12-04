@@ -17,7 +17,7 @@
   },
   {
     "-1001624823173": {
-      "message_id": 148,
+      "message_id": 150,
       "image_url": "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/refs/heads/main/images/kyiv/gpv-35-1-emergency.png",
       "caption": "⚡️ Графік стабілізаційних вимкнень. Це повідомлення оновлюється щогодини автоматично."
     }
@@ -124,7 +124,7 @@
   },
   {
     "813909688": {
-      "message_id": 1054,
+      "message_id": 1068,
       "image_url": "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/refs/heads/main/images/kyiv/gpv-2-1-emergency.png",
       "caption": "⚡️ Графік стабілізаційних вимкнень. Це повідомлення оновлюється щогодини автоматично."
     }

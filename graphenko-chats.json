@@ -7,9 +7,9 @@
         163547
       ],
       "image_url": [
-        "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/refs/heads/main/images/kyiv-region/gpv-2-1-emergency.png",
-        "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/refs/heads/main/images/kyiv-region/gpv-all-today.png",
-        "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/refs/heads/main/images/kyiv-region/gpv-all-tomorrow.png"
+        "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/refs/heads/main/images/kyiv-region/gpv-2-1-emergency-diff.png",
+        "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/refs/heads/main/images/kyiv-region/gpv-all-today-diff.png",
+        "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/refs/heads/main/images/kyiv-region/gpv-all-tomorrow-diff.png"
       ],
       "caption": "⚡️ Графіки стабілізаційних вимкнень на сьогодні та завтра. Це повідомлення оновлюється щогодини автоматично.",
       "message_thread_id": 105690

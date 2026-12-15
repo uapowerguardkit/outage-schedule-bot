@@ -1,9 +1,9 @@
 import './src/config/env.mjs';
-import { MAP_FILE, API_BASE, OUTAGE_IMAGES_BASE, DEFAULT_CAPTION } from './src/config/constants.mjs';
+import { MAP_FILE, OUTAGE_IMAGES_BASE, DEFAULT_CAPTION } from './src/config/constants.mjs';
 import { loadMessageMapFromFile, saveMessageMapToFile } from './src/storage/messageMapIO.mjs';
 import { withTimestamp } from './src/utils/time.mjs';
-import { cacheBustedUrl, isValidOutageImageUrl, verifyRemotePng } from './src/utils/url.mjs';
-import { getMe, getUpdates, ackUpdates, pinMessage as pinTelegramMessage, deleteMessage, sendTextMessage, sendMediaGroup, editMessageMedia } from './src/telegram/api.mjs';
+import { isValidOutageImageUrl, verifyRemotePng } from './src/utils/url.mjs';
+import { getMe, getUpdates, ackUpdates, pinMessage as pinTelegramMessage, deleteMessage, sendTextMessage, sendMediaGroup, sendTelegramPhoto, editMessageMedia } from './src/telegram/api.mjs';
 
 // Завантаження мапи chat_id -> { message_id }
 let mapWasNormalized = false;
@@ -31,27 +31,33 @@ function removeChat(chatId, reason = '') {
   return false;
 }
 
-function removeChatWithoutAdminRights(chatId, json) {
-  if (json?.error_code !== 400 || typeof json.description !== 'string' ||
-    ![
-      'need administrator rights in the channel chat',
-      'not enough rights',
-      'chat not found',
-      'user is deactivated'
-    ].some(reason => json.description.toLowerCase().includes(reason))) {
-    return false;
+function handleInactiveChat(chatId, json) {
+  const target = json?.parameters?.migrate_to_chat_id;
+  if (json?.error_code === 400 && Number.isSafeInteger(target) && target < 0 &&
+      String(target) !== String(chatId) && messageMap[chatId]) {
+    // Telegram upgraded this group. IDs of posts belong to the old chat.
+    // Never overwrite a schedule already configured in the supergroup.
+    const current = messageMap[target] ?? {};
+    const previous = messageMap[chatId];
+    if (!current.image_url && previous.image_url) current.image_url = previous.image_url;
+    if (current.caption === undefined && previous.caption !== undefined) current.caption = previous.caption;
+    messageMap[target] = current;
+    return removeChat(chatId, 'migrated to supergroup');
   }
-  return removeChat(String(chatId), json.description);
-}
-
-function removeChatOnForbidden(chatId, json) {
-  if (json?.error_code !== 403) return false;
-  return removeChat(String(chatId), json.description || '403 Forbidden');
+  if (json?.error_code === 403) return removeChat(chatId, json.description || '403 Forbidden');
+  if (json?.error_code !== 400 || typeof json.description !== 'string') return false;
+  const inactive = [
+    'need administrator rights in the channel chat',
+    'not enough rights',
+    'chat not found',
+    'user is deactivated'
+  ].some(reason => json.description.toLowerCase().includes(reason));
+  return inactive && removeChat(chatId, json.description);
 }
 
 async function pinMessage(chatId, messageId) {
   const result = await pinTelegramMessage(chatId, messageId);
-  if (removeChatWithoutAdminRights(chatId, result.json) || removeChatOnForbidden(chatId, result.json)) {
+  if (handleInactiveChat(chatId, result.json)) {
     return { ok: true, reason: 'unregistered' };
   }
   return result;
@@ -101,29 +107,19 @@ function registerFromUpdates(updates) {
 
 
 async function sendPhoto(chat) {
-  const url = `${API_BASE}/sendPhoto`;
   const caption = withTimestamp(chat.caption);
-  const photoUrl = cacheBustedUrl(chat.image_url);
   const body = {
     chat_id: chat.chat_id,
-    photo: photoUrl,
+    photo: Array.isArray(chat.image_url) ? chat.image_url[0] : chat.image_url,
     caption
   };
   if (chat.message_thread_id !== undefined) {
     body.message_thread_id = chat.message_thread_id;
   }
   try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
-    });
-    const json = await res.json();
+    const json = await sendTelegramPhoto(body);
     if (!json.ok) {
-      if (removeChatWithoutAdminRights(chat.chat_id, json)) {
-        return { ok: true, chat, reason: 'unregistered' };
-      }
-      if (removeChatOnForbidden(chat.chat_id, json)) {
+      if (handleInactiveChat(chat.chat_id, json)) {
         return { ok: true, chat, reason: 'unregistered' };
       }
       // Форум-тред закрито (Bad Request: TOPIC_CLOSED) — вважаємо некритичною ситуацією: пропускаємо чат
@@ -147,23 +143,19 @@ async function sendPhoto(chat) {
 
 async function editPhoto(chat, messageId) {
   const caption = withTimestamp(chat.caption);
-  const photoUrl = cacheBustedUrl(chat.image_url);
   const payload = {
     chat_id: chat.chat_id,
     message_id: Number(messageId),
     media: {
       type: 'photo',
-      media: photoUrl,
+      media: Array.isArray(chat.image_url) ? chat.image_url[0] : chat.image_url,
       caption
     }
   };
   try {
     const json = await editMessageMedia(payload);
     if (!json.ok) {
-      if (removeChatWithoutAdminRights(chat.chat_id, json)) {
-        return { ok: true, chat, reason: 'unregistered' };
-      }
-      if (removeChatOnForbidden(chat.chat_id, json)) {
+      if (handleInactiveChat(chat.chat_id, json)) {
         return { ok: true, chat, reason: 'unregistered' };
       }
       // Обробка "message is not modified" як не-критичної ситуації
@@ -178,12 +170,13 @@ async function editPhoto(chat, messageId) {
         console.warn(`SKIP editPhoto for ${chat.chat_id}/${messageId}: ${json.description}`);
         return { ok: true, chat, reason: 'topic-closed' };
       }
-      // Якщо 400 — наприклад, повідомлення видалене: створюємо нове
-      if (json.error_code === 400) {
-        console.warn(`EDIT 400 for ${chat.chat_id}/${messageId}: ${json.description}. Will send new message.`);
-        // Спробуємо видалити старе повідомлення, щоб не засмічувати чат
-        await deleteMessage(chat.chat_id, messageId);
+      // Telegram can also return 400 for invalid media. Keep the existing
+      // post unless the message itself is missing or cannot be edited.
+      if (json.error_code === 400 && /message to edit not found|message can't be edited/i.test(json.description)) {
         const sent = await sendPhoto(chat);
+        if (sent.ok && sent.message_id && /message can't be edited/i.test(json.description)) {
+          await deleteMessage(chat.chat_id, messageId);
+        }
         return { ...sent, replaced: true };
       }
       console.error(`editMessageMedia ERROR for ${chat.chat_id}/${messageId}:`, JSON.stringify(json));
@@ -206,7 +199,7 @@ async function sendAlbum(chat) {
   const media = images.map((url, index) => {
     return {
       type: 'photo',
-      media: cacheBustedUrl(url),
+      media: url,
       // caption only for the first item
       caption: index === 0 ? caption : ''
     };
@@ -214,11 +207,7 @@ async function sendAlbum(chat) {
 
   const res = await sendMediaGroup(chat.chat_id, media, { message_thread_id: chat.message_thread_id });
   if (!res.ok) {
-    if (removeChatWithoutAdminRights(chat.chat_id, res.json)) {
-      return { ok: true, chat, reason: 'unregistered' };
-    }
-    // Check for specific errors if needed
-    if (removeChatOnForbidden(chat.chat_id, res.json)) {
+    if (handleInactiveChat(chat.chat_id, res.json)) {
       return { ok: true, chat, reason: 'unregistered' };
     }
     return { ok: false, chat, json: res.json };
@@ -261,13 +250,12 @@ async function editAlbum(chat, existingMessageIds) {
 
     // We reuse editPhoto logic but need to adapt it or call editMessageMedia directly
     // Let's call editMessageMedia directly here to avoid confusion
-    const photoUrl = cacheBustedUrl(imgUrl);
     const payload = {
       chat_id: chat.chat_id,
       message_id: Number(msgId),
       media: {
         type: 'photo',
-        media: photoUrl,
+        media: imgUrl,
         caption: isFirst ? caption : ''
       }
     };
@@ -276,10 +264,7 @@ async function editAlbum(chat, existingMessageIds) {
       const json = await editMessageMedia(payload);
 
       if (!json.ok) {
-        if (removeChatWithoutAdminRights(chat.chat_id, json)) {
-          return { ok: true, chat, reason: 'unregistered' };
-        }
-        if (removeChatOnForbidden(chat.chat_id, json)) {
+        if (handleInactiveChat(chat.chat_id, json)) {
           return { ok: true, chat, reason: 'unregistered' };
         }
         if (json.error_code === 400 && typeof json.description === 'string' && json.description.includes('message is not modified')) {
@@ -317,7 +302,7 @@ async function editAlbum(chat, existingMessageIds) {
 async function sendWelcomeMessage(chat_id) {
   const text = '🤖 GraphenkoBot був успішно підключений. Готовий до подальших команд.';
   const r = await sendTextMessage(chat_id, text);
-  if (removeChatWithoutAdminRights(chat_id, r.json) || removeChatOnForbidden(chat_id, r.json)) {
+  if (handleInactiveChat(chat_id, r.json)) {
     return { ok: true, reason: 'unregistered' };
   }
   if (r.ok) {
@@ -519,96 +504,29 @@ function updateStoredChatFields(chatId, effective) {
 
     const isAlbumConfig = Array.isArray(effective.image_url) && effective.image_url.length > 1;
 
-    // STATE MIGRATION / HANDLING
-
-    // Case 1: Config is Album, but we have Single stored -> Delete Single, Send Album
-    if (isAlbumConfig && knownSingle) {
-      console.log(`Switching ${chatId} from Single to Album. Deleting old message ${knownSingle}...`);
-      await deleteMessage(chatId, knownSingle);
-      // continue to send new album
-    }
-
-    // Case 2: Config is Single, but we have Album stored -> Delete Album, Send Single
-    if (!isAlbumConfig && knownAlbum) {
-      console.log(`Switching ${chatId} from Album to Single. Deleting old messages ${knownAlbum.join(',')}...`);
-      for (const mid of knownAlbum) await deleteMessage(chatId, mid);
-      // continue to send new single
-    }
-
-    // Case 3: Config is Album, we have Album stored, but size mismatch -> Delete Album, Send Album
-    if (isAlbumConfig && knownAlbum && knownAlbum.length !== effective.image_url.length) {
-      console.log(`Album size changed for ${chatId}. Deleting old messages...`);
-      for (const mid of knownAlbum) await deleteMessage(chatId, mid);
-      // continue to send new album
-    }
-
-    // Now decide action based on current clean state
-
-    // RELOAD state after potential deletions (we haven't updated map yet, but we know what we deleted)
-    // Actually simpler: if we deleted, we just treat it as "not known" for the next step.
-    // But we need to be careful not to use the old 'knownSingle' / 'knownAlbum' variables if we just deleted them.
-
-    // Let's refine:
-    let mode = 'send'; // or 'edit'
-    let currentIds = null; // single ID or array of IDs to edit
-
-    if (isAlbumConfig) {
-      if (knownAlbum && knownAlbum.length === effective.image_url.length) {
-        mode = 'edit';
-        currentIds = knownAlbum;
-      } else {
-        mode = 'send';
-      }
+    // Keep the previous post until its replacement has been delivered.
+    const canEdit = isAlbumConfig
+      ? !knownSingle && knownAlbum?.length === effective.image_url.length
+      : !knownAlbum && knownSingle;
+    let result;
+    if (canEdit) {
+      result = isAlbumConfig
+        ? await editAlbum(effective, knownAlbum)
+        : await editPhoto(effective, knownSingle);
     } else {
-      // Single config
-      if (knownSingle && !isAlbumConfig) { // ensure we didn't just decide to delete it
-        // wait, if we had knownSingle and isAlbumConfig was true, we deleted it.
-        // so if isAlbumConfig is false, and we have knownSingle, we edit.
-        mode = 'edit';
-        currentIds = knownSingle;
-      } else {
-        mode = 'send';
+      result = isAlbumConfig ? await sendAlbum(effective) : await sendPhoto(effective);
+    }
+    results.push(result);
+    if (result.reason === 'unregistered') continue;
+    if (result.ok && (result.message_id || result.message_ids)) {
+      if (result.message_ids) setMessageIds(chatId, result.message_ids);
+      else setMessageId(chatId, result.message_id);
+      if (!canEdit) {
+        const previous = knownAlbum || (knownSingle ? [knownSingle] : []);
+        for (const id of previous) await deleteMessage(chatId, id);
       }
     }
-
-    // Override mode if we just performed a deletion logic above
-    if (isAlbumConfig && knownSingle) mode = 'send';
-    if (!isAlbumConfig && knownAlbum) mode = 'send';
-    if (isAlbumConfig && knownAlbum && knownAlbum.length !== effective.image_url.length) mode = 'send';
-
-    if (mode === 'send') {
-      if (isAlbumConfig) {
-        const r = await sendAlbum(effective);
-        if (r && r.ok && r.reason === 'unregistered') { results.push(r); continue; }
-        if (r.ok && r.message_ids) setMessageIds(chatId, r.message_ids);
-        updateStoredChatFields(chatId, effective);
-        results.push(r);
-      } else {
-        const r = await sendPhoto(effective);
-        if (r && r.ok && r.reason === 'unregistered') { results.push(r); continue; }
-        if (r.ok && r.message_id) setMessageId(chatId, r.message_id);
-        updateStoredChatFields(chatId, effective);
-        results.push(r);
-      }
-    } else {
-      // Edit
-      if (isAlbumConfig) {
-        const r = await editAlbum(effective, currentIds);
-        if (r && r.ok && r.reason === 'unregistered') { results.push(r); continue; }
-        // if edit failed due to size mismatch (should be caught above) or other fatal, we might want to resend?
-        // For now, simple edit.
-        updateStoredChatFields(chatId, effective);
-        results.push(r);
-      } else {
-        const r = await editPhoto(effective, currentIds);
-        if (r && r.ok && r.reason === 'unregistered') { results.push(r); continue; }
-        if (r.ok && r.replaced && r.message_id) {
-          setMessageId(chatId, r.message_id);
-        }
-        updateStoredChatFields(chatId, effective);
-        results.push(r);
-      }
-    }
+    updateStoredChatFields(chatId, effective);
 
     // невелика пауза, щоб не спамити API
     await new Promise(r => setTimeout(r, 600));
@@ -616,10 +534,8 @@ function updateStoredChatFields(chatId, effective) {
 
   // 3) Зберігаємо мапу, якщо змінилась
   if (mapDirty) {
-    const ok = saveMessageMap(messageMap);
-    if (ok) {
-      console.log('Message map saved to graphenko-chats.json.');
-    }
+    if (!saveMessageMap(messageMap)) throw new Error('Failed to save the message map');
+    console.log('Message map saved to graphenko-chats.json.');
   } else {
     console.log('Message map unchanged.');
   }

@@ -110,7 +110,9 @@
   },
   {
     "-1004328458257": {
-      "welcome_message_id": 249
+      "message_id": 254,
+      "image_url": "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/refs/heads/main/images/odesa/gpv-4-2-emergency.png",
+      "caption": "⚡️ Графік стабілізаційних вимкнень. Це повідомлення оновлюється щогодини автоматично."
     }
   },
   {
